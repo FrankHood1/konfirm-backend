@@ -3,8 +3,8 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
-    "start": "ts-node -r tsconfig-paths/register src/main.ts",
-    "build": "tsc -p tsconfig.json",
+    "start": "node init && ts-node -r tsconfig-paths/register src/main.ts",
+    "build": "node init && tsc -p tsconfig.json",
     "test": "jest",
     "test:fast": "jest --selectProjects fast",
     "test:live": "jest --selectProjects live",
