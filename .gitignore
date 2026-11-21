@@ -1,8 +1,8 @@
 node_modules/
 dist/
-.env
 *.log
 reconciler/target/
 *.sqlite
 db/backups/
 coverage/
+config.bat
