@@ -1,7 +1,7 @@
 # Payment detail panel with investigation notes thread
 
 **Issue:** #34 — No dispute/investigation notes on payments beyond a one-shot status-change reason  
-**Backend:** migration `028_payment_notes`, `AdminPaymentNotesService`,  
+**Backend:** migration `043_payment_notes` (renamed from `028_payment_notes`, #497), `AdminPaymentNotesService`,  
 `POST /admin/payments/:id/notes`, `GET /admin/payments/:id/notes`
 
 ---

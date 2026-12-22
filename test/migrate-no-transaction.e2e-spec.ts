@@ -1,5 +1,8 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { Pool } from 'pg';
-import { applyMigrationSql, isNonTransactional, runUp } from '../db/migrate';
+import { applyMigrationSql, isNonTransactional, up } from '../db/migrate';
 
 // Regression for CREATE INDEX CONCURRENTLY: Postgres rejects it inside a
 // transaction block, so it only works through the runner's `-- no-transaction`
@@ -49,29 +52,38 @@ describe('migration runner non-transactional path (e2e)', () => {
 // Regression for the silent-drift bug class: an already-applied migration file
 // whose content changed must make `up` fail loudly instead of being ignored.
 describe('migration runner checksum guard (e2e)', () => {
-  const db = new Pool({ connectionString: process.env.DATABASE_URL });
-  const table = 'migrate_checksum_probe';
+  // Isolated from the shared test DB: a probe schema holds its own
+  // schema_migrations, and the migrations come from a throwaway directory.
+  // The real schema_migrations table (already fully migrated by CI) is never touched.
+  const admin = new Pool({ connectionString: process.env.DATABASE_URL });
+  const schema = 'migrate_checksum_probe';
+  const dir = mkdtempSync(join(tmpdir(), 'migrate-checksum-'));
+  let db: Pool;
 
   beforeAll(async () => {
-    await db.query(`DROP TABLE IF EXISTS ${table}`);
-    await db.query('DROP TABLE IF EXISTS schema_migrations');
+    await admin.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
+    await admin.query(`CREATE SCHEMA ${schema}`);
+    db = new Pool({ connectionString: process.env.DATABASE_URL, options: `-c search_path=${schema}` });
+    writeFileSync(join(dir, '001_probe.up.sql'), `CREATE TABLE probe (id INT);`);
+    writeFileSync(join(dir, '001_probe.down.sql'), `DROP TABLE probe;`);
   });
 
   afterAll(async () => {
-    await db.query(`DROP TABLE IF EXISTS ${table}`);
-    await db.query('DROP TABLE IF EXISTS schema_migrations');
     await db.end();
+    await admin.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
+    await admin.end();
+    rmSync(dir, { recursive: true, force: true });
   });
 
   it('records a checksum and rejects an edited already-applied migration', async () => {
-    await runUp();
-    const applied = await db.query(`SELECT checksum FROM schema_migrations WHERE name = '001_merchants'`);
+    await up(db, dir);
+    const applied = await db.query(`SELECT checksum FROM schema_migrations WHERE name = '001_probe'`);
     expect(applied.rows[0].checksum).toMatch(/^[0-9a-f]{64}$/);
 
     // Simulate the file having been edited after it was applied.
-    await db.query(`UPDATE schema_migrations SET checksum = $1 WHERE name = '001_merchants'`, ['0'.repeat(64)]);
+    await db.query(`UPDATE schema_migrations SET checksum = $1 WHERE name = '001_probe'`, ['0'.repeat(64)]);
 
-    await expect(runUp()).rejects.toThrow(/checksum mismatch/);
+    await expect(up(db, dir)).rejects.toThrow(/checksum mismatch/);
     // Nothing new was applied.
     const count = await db.query('SELECT COUNT(*)::int AS n FROM schema_migrations');
     expect(count.rows[0].n).toBe(1);

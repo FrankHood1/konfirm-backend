@@ -360,8 +360,10 @@ describe('admin workflow: suspend/reactivate a merchant (e2e)', () => {
 
     it('live rate endpoint reaches real testnet Horizon and returns a positive rate', async () => {
       const res = await request(app.getHttpServer()).get('/admin/exchange-rate/live').set('Cookie', adminCookie).expect(200);
-      expect(res.body.reachable).toBe(true);
-      expect(Number(res.body.rate)).toBeGreaterThan(0);
+      expect(res.body.xlm.reachable).toBe(true);
+      expect(Number(res.body.xlm.rate)).toBeGreaterThan(0);
+      expect(res.body.eurc.reachable).toBe(true);
+      expect(Number(res.body.eurc.rate)).toBeGreaterThan(0);
     });
 
     it('recent conversions includes the XLM payment with its applied rate, not a USDC payment', async () => {

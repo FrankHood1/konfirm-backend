@@ -55,11 +55,15 @@ const RETRY_DELAY: Duration = Duration::from_millis(500);
 /// One retry after a single transient blip, then fails open with a logged
 /// warning, same as payments.service.ts's isAllowedOnChain.
 pub async fn is_allowed_on_chain(address: &str) -> bool {
+    check_with_fail_open(&rpc_url(), &compliance_contract_id(), &simulation_source(), address).await
+}
+
+async fn check_with_fail_open(rpc_url: &str, contract_id: &str, source: &str, address: &str) -> bool {
     for attempt in 0..2 {
         if attempt > 0 {
             tokio::time::sleep(RETRY_DELAY).await;
         }
-        match timeout(CHECK_TIMEOUT, run_check(address)).await {
+        match timeout(CHECK_TIMEOUT, run_check(rpc_url, contract_id, source, address)).await {
             Ok(Ok(allowed)) => return allowed,
             Ok(Err(err)) => {
                 tracing::warn!(address, attempt, error = %err, "compliance check attempt failed");
@@ -87,9 +91,9 @@ pub async fn is_allowed_on_chain(address: &str) -> bool {
 // construction to fetch the contract spec, and is therefore cached there).
 // Constructing fresh per call is simplest and correct — no shared client
 // state to poison if a call ever hangs.
-async fn run_check(address: &str) -> anyhow::Result<bool> {
-    let rpc = Server::new(&rpc_url(), Options::default()).map_err(|e| anyhow::anyhow!("{e}"))?;
-    let contract = Contracts::new(&compliance_contract_id()).map_err(|e| anyhow::anyhow!("{e}"))?;
+async fn run_check(rpc_url: &str, contract_id: &str, source: &str, address: &str) -> anyhow::Result<bool> {
+    let rpc = Server::new(rpc_url, Options::default()).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let contract = Contracts::new(contract_id).map_err(|e| anyhow::anyhow!("{e}"))?;
     let addr_scval = Address::new(address)
         .map_err(|e| anyhow::anyhow!("{e}"))?
         .to_sc_val()
@@ -104,7 +108,7 @@ async fn run_check(address: &str) -> anyhow::Result<bool> {
     // test_multiple_simulations_without_incrementing test before trusting
     // this — this method exists specifically so repeated read-only calls
     // like this one never need a real account fetch first.
-    let mut source_account = Account::new(&simulation_source(), "0").map_err(|e| anyhow::anyhow!("{e}"))?;
+    let mut source_account = Account::new(source, "0").map_err(|e| anyhow::anyhow!("{e}"))?;
 
     let tx = TransactionBuilder::new(&mut source_account, Networks::testnet(), None)
         .fee(100u32)
@@ -131,34 +135,40 @@ async fn run_check(address: &str) -> anyhow::Result<bool> {
 mod test {
     use super::*;
 
-    // Against the real, live compliance contract on testnet, not a mock —
-    // #[ignore]d so CI's blocking offline test step never touches the
-    // network; it runs in the non-blocking `cargo test -- --ignored` step.
+    // Against the real, live compliance contract on testnet, not a mock.
+    // Calls run_check directly rather than is_allowed_on_chain, because that
+    // one fails open: it would return true on RPC or contract-ID errors and
+    // this test would pass without proving anything. Marked #[ignore] so it
+    // only runs in the live-network CI pass (--include-ignored).
     // The blocked-address branch (ScVal::Bool(false)) was verified
     // manually against a throwaway address blocked and then cleared via
     // the deployer identity — not committed here as an automated test,
     // since that would need this suite to carry admin rights over the
     // compliance contract and mutate real on-chain state on every run.
-    // This decode path doesn't special-case true vs. false (see
-    // run_check's match arm), so proving it decodes a real ScVal::Bool
-    // correctly for one value is what actually matters here.
     #[tokio::test]
     #[ignore = "live testnet"]
     async fn is_allowed_returns_true_for_a_known_unblocked_address_on_live_testnet() {
-        let allowed = is_allowed_on_chain(&simulation_source()).await;
+        let allowed = run_check(&rpc_url(), &compliance_contract_id(), &simulation_source(), &simulation_source())
+            .await
+            .expect("live compliance check should decode a result, not error");
         assert!(allowed, "the facilitator's own address should never be blocked");
     }
 
     // Fail-open path: nothing listens on port 1, so every attempt errors
     // immediately and the check must still resolve to true after the retry.
     // Bounded by 2 * CHECK_TIMEOUT plus the retry delay, the worst case if
-    // each attempt hung until timeout instead.
+    // each attempt hung until timeout instead. The RPC URL is passed in
+    // directly, so no process-wide env var is touched.
     #[tokio::test]
     async fn is_allowed_fails_open_when_rpc_is_unreachable() {
-        std::env::set_var("SOROBAN_RPC_URL", "http://127.0.0.1:1");
         let started = std::time::Instant::now();
-        let allowed = is_allowed_on_chain(&simulation_source()).await;
-        std::env::remove_var("SOROBAN_RPC_URL");
+        let allowed = check_with_fail_open(
+            "http://127.0.0.1:1",
+            COMPLIANCE_CONTRACT_ID_DEFAULT,
+            SIMULATION_SOURCE_DEFAULT,
+            SIMULATION_SOURCE_DEFAULT,
+        )
+        .await;
         assert!(allowed, "an unreachable compliance check must fail open");
         assert!(started.elapsed() <= 2 * CHECK_TIMEOUT + RETRY_DELAY + Duration::from_secs(1));
     }

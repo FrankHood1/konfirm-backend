@@ -139,6 +139,27 @@ describe('AuthService (integration, real Postgres)', () => {
     expect(confirmationMail?.subject).toContain('Confirm your new Konfirm email address');
   });
 
+  it('logout with a current token revokes all sessions; replaying a stale token changes nothing', async () => {
+    const email = freshEmail();
+    const { token, merchant } = await auth.signup(
+      email,
+      'logout-password-123',
+      'Logout Test',
+      'GBXBABMFZIJPTOFI6STUXA2FMEXDBB4URBD3VS5XDHKMFHGLJZ5WPQBB',
+    );
+    const versionOf = async () =>
+      (await pool.query('SELECT session_version FROM merchants WHERE id = $1', [merchant.id])).rows[0].session_version;
+
+    const before = await versionOf();
+    await auth.logout(token);
+    const afterFirst = await versionOf();
+    expect(afterFirst).toBe(before + 1);
+
+    // The token is now stale (sv no longer matches the row): replaying it is a no-op.
+    await auth.logout(token);
+    expect(await versionOf()).toBe(afterFirst);
+  });
+
   it('sends a security alert to the previous email address when confirmEmailChange succeeds', async () => {
     const email = freshEmail();
     const { merchant } = await auth.signup(

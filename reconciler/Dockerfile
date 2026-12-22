@@ -26,8 +26,11 @@ FROM debian:bookworm-slim
 # stage) and ca-certificates stay; libdbus-1-3/libudev1 are gone along with
 # the `stellar` binary that was the only thing needing them.
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libssl3 \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --uid 10001 --no-create-home reconciler
 COPY --from=builder /build/target/release/konfirm-reconciler /usr/local/bin/konfirm-reconciler
+
+USER reconciler
 
 # No internal `while true` restart loop here — the hosting platform's own
 # restart-on-exit policy relaunches this when `watch` exits (hitting

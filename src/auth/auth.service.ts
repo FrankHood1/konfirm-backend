@@ -344,7 +344,9 @@ export class AuthService {
 
   // Bumps session_version the same way a password reset does, so the token
   // being logged out (and any copy of it) stops passing AuthGuard. A missing
-  // or already-invalid token has nothing to revoke, so it's a no-op.
+  // or already-invalid token has nothing to revoke, so it's a no-op. So is a
+  // token that's already been superseded (its sv no longer matches the row):
+  // a replayed stale token must not be able to sign out the current sessions.
   // Member sessions (member_id present) bump merchant_members.session_version;
   // owner sessions bump merchants.session_version.
   async logout(token: string | undefined): Promise<void> {
@@ -357,11 +359,14 @@ export class AuthService {
     }
     if (claims.member_id) {
       await pool.query(
-        'UPDATE merchant_members SET session_version = session_version + 1 WHERE id = $1',
-        [claims.member_id],
+        'UPDATE merchant_members SET session_version = session_version + 1 WHERE id = $1 AND session_version = $2',
+        [claims.member_id, claims.sv ?? 0],
       );
     } else {
-      await pool.query('UPDATE merchants SET session_version = session_version + 1 WHERE id = $1', [claims.id]);
+      await pool.query(
+        'UPDATE merchants SET session_version = session_version + 1 WHERE id = $1 AND session_version = $2',
+        [claims.id, claims.sv ?? 0],
+      );
     }
   }
 

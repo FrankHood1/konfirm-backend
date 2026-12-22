@@ -1,6 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { pool } from '../db/pool';
-import { USDC_ISSUER } from '../common/stellar-network';
+import { EURC_ISSUER, USDC_ISSUER } from '../common/stellar-network';
 import { HORIZON_URL } from '../common/stellar-network';
 
 // Same testnet USDC issuer as src/common/asset.ts and the reconciler's
@@ -32,12 +32,28 @@ interface OrderBookResponse {
 const LIVE_RATE_TIMEOUT_MS = 5_000;
 
 @Injectable()
+export interface LiveRate {
+  rate: string | null;
+  reachable: boolean;
+}
+
 export class AdminExchangeRateService {
   private readonly logger = new Logger(AdminExchangeRateService.name);
 
-  async liveXlmUsdcRate(): Promise<{ rate: string | null; reachable: boolean }> {
+  async liveRates(): Promise<{ xlm: LiveRate; eurc: LiveRate }> {
+    const [xlm, eurc] = await Promise.all([
+      this.liveUsdcMidRate('selling_asset_type=native', 'XLM'),
+      this.liveUsdcMidRate(
+        `selling_asset_type=credit_alphanum4&selling_asset_code=EURC&selling_asset_issuer=${EURC_ISSUER}`,
+        'EURC',
+      ),
+    ]);
+    return { xlm, eurc };
+  }
+
+  private async liveUsdcMidRate(sellingQuery: string, label: string): Promise<LiveRate> {
     try {
-      const url = `${HORIZON_URL}/order_book?selling_asset_type=native&buying_asset_type=credit_alphanum4&buying_asset_code=USDC&buying_asset_issuer=${USDC_ISSUER}`;
+      const url = `${HORIZON_URL}/order_book?${sellingQuery}&buying_asset_type=credit_alphanum4&buying_asset_code=USDC&buying_asset_issuer=${USDC_ISSUER}`;
       const res = await fetch(url, { signal: AbortSignal.timeout(LIVE_RATE_TIMEOUT_MS) });
       if (!res.ok) throw new Error(`horizon returned ${res.status}`);
       const body = (await res.json()) as OrderBookResponse;
@@ -47,7 +63,7 @@ export class AdminExchangeRateService {
       const rate = bestBid !== null && bestAsk !== null ? (bestBid + bestAsk) / 2 : (bestBid ?? bestAsk)!;
       return { rate: rate.toFixed(7), reachable: true };
     } catch (err) {
-      this.logger.warn(`could not fetch live XLM/USDC rate: ${err}`);
+      this.logger.warn(`could not fetch live ${label}/USDC rate: ${err}`);
       return { rate: null, reachable: false };
     }
   }

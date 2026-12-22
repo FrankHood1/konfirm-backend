@@ -6,7 +6,7 @@ mod store;
 mod verdict;
 
 use anyhow::{bail, Context, Result};
-use horizon::HorizonClient;
+use horizon::{HorizonClient, PaymentOp};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -176,6 +176,8 @@ impl CursorKey {
 }
 
 async fn watch(merchant_address: &str, max_polls: u32, interval_secs: u64) -> Result<()> {
+    // Fail fast on a malformed PLATFORM_FEE_FLOOR, before any payment is recorded.
+    money::configured_floor()?;
     let store = Store::connect(&database_url()).await?;
     let horizon = HorizonClient::new(&horizon_url());
 
@@ -201,6 +203,7 @@ async fn watch(merchant_address: &str, max_polls: u32, interval_secs: u64) -> Re
     let mut pending_checks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
 
     let mut found_any = false;
+    let mut in_flight: Option<PaymentOp> = None;
     for poll_num in 1..=max_polls {
         tracing::info!(poll_num, cursor, "polling horizon");
         let found = poll_once(
@@ -211,6 +214,7 @@ async fn watch(merchant_address: &str, max_polls: u32, interval_secs: u64) -> Re
             &mut cursor,
             &cursor_key,
             &mut pending_checks,
+            &mut in_flight,
         )
         .await?;
         found_any = found_any || found;
@@ -233,6 +237,8 @@ async fn watch(merchant_address: &str, max_polls: u32, interval_secs: u64) -> Re
 // but a single merchant's transient Horizon trouble no longer takes any
 // other merchant's polling down with it — see watch_merchant_supervised.
 async fn watch_all(interval_secs: u64) -> Result<()> {
+    // Fail fast on a malformed PLATFORM_FEE_FLOOR, before any payment is recorded.
+    money::configured_floor()?;
     let store = Store::connect(&database_url()).await?;
     spawn_liveness_watchdog();
 
@@ -333,27 +339,39 @@ async fn watch_merchant_supervised(store: Store, merchant_id: Uuid, merchant_add
             }
         }
     };
-    if cursor == "now" {
-        match horizon.resolve_now_cursor(&merchant_address).await {
-            Ok(c) => {
-                cursor = c;
-                tracing::info!(merchant_id = %merchant_id, cursor, "resolved 'now' cursor to current head");
-                if let Err(err) = cursor_key.set(&store, &cursor).await {
-                    tracing::warn!(merchant_id = %merchant_id, error = %err, "failed to persist initial cursor — will retry via next matched payment");
-                }
-            }
-            Err(err) => {
-                tracing::warn!(merchant_id = %merchant_id, error = %err, "failed to resolve 'now' cursor — will retry next poll");
-            }
-        }
-    }
-
     let mut pending_checks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    let mut failures = OpFailureTracker::default();
+    let mut in_flight: Option<PaymentOp> = None;
 
     loop {
         record_tick();
+        match poll_once(&horizon, &store, &merchant, &merchant_address, &mut cursor, &cursor_key, &mut pending_checks, &mut in_flight).await {
+    let horizon_ref = &horizon;
+    let address: &str = &merchant_address;
+    let store_ref = &store;
+    let cursor_key_ref = &cursor_key;
+
+    loop {
+        record_tick();
+        // Resolve 'now' inside the loop, not once before it: a failed resolve
+        // must be retried, and payments_since must never see the literal
+        // 'now' (Horizon would return only ops after this request, silently
+        // skipping anything that lands between polls).
+        if let Err(err) = advance_now_cursor(
+            &mut cursor,
+            move || horizon_ref.resolve_now_cursor(address),
+            move |c: String| async move { cursor_key_ref.set(store_ref, &c).await },
+        )
+        .await
+        {
+            tracing::warn!(merchant_id = %merchant_id, error = %err, "failed to resolve 'now' cursor — backing off and retrying; no poll until resolved");
+            tokio::time::sleep(backoff).await;
+            continue;
+        }
+
         match poll_once(&horizon, &store, &merchant, &merchant_address, &mut cursor, &cursor_key, &mut pending_checks).await {
             Ok(_found) => {
+                failures.reset();
                 // watch-all runs indefinitely, unlike watch()'s bounded
                 // run which only ever drains this Vec once at the very
                 // end — pruning here every poll keeps it bounded to
@@ -363,11 +381,95 @@ async fn watch_merchant_supervised(store: Store, merchant_id: Uuid, merchant_add
                 tokio::time::sleep(Duration::from_secs(interval_secs)).await;
             }
             Err(err) => {
+                // A failure attributable to one specific op is counted against
+                // that op; after MAX_CONSECUTIVE_OP_FAILURES it is recorded for
+                // review and skipped, so it can't wedge the cursor forever. A
+                // failure with no op in flight (e.g. the Horizon page fetch
+                // itself) is just backed off, as before.
+                if let Some(op) = in_flight.take() {
+                    let attempts = failures.record_failure(&op.paging_token);
+                    if attempts >= MAX_CONSECUTIVE_OP_FAILURES {
+                        let last_error = format!("{err:#}");
+                        match store.record_skipped_op(merchant_id, &op, attempts, &last_error).await {
+                            Ok(()) => {
+                                tracing::error!(
+                                    merchant_id = %merchant_id,
+                                    paging_token = %op.paging_token,
+                                    attempts,
+                                    error = %last_error,
+                                    "skipping op after repeated failures — recorded in reconciler_skipped_ops for review"
+                                );
+                                cursor = op.paging_token.clone();
+                                if let Err(err) = cursor_key.set(&store, &cursor).await {
+                                    tracing::warn!(merchant_id = %merchant_id, error = %err, "failed to persist cursor past skipped op");
+                                }
+                                failures.reset();
+                                continue;
+                            }
+                            Err(record_err) => {
+                                tracing::error!(merchant_id = %merchant_id, error = %record_err, "failed to record skipped op — will retry");
+                            }
+                        }
+                    }
+                }
                 tracing::warn!(merchant_id = %merchant_id, error = %err, "poll failed — backing off and retrying; other merchants unaffected");
                 tokio::time::sleep(backoff).await;
             }
         }
     }
+}
+
+// Consecutive failures on the same op before the supervisor gives up on it.
+// Low enough that a permanently bad op can't stall a merchant for long, high
+// enough that a few transient Horizon errors on one op don't skip a real payment.
+const MAX_CONSECUTIVE_OP_FAILURES: u32 = 5;
+
+// Counts consecutive failures on one paging token. A failure on a different
+// token restarts the count, and any successful poll clears it, so only an op
+// that keeps failing is ever skipped.
+#[derive(Default)]
+struct OpFailureTracker {
+    paging_token: Option<String>,
+    count: u32,
+}
+
+impl OpFailureTracker {
+    fn record_failure(&mut self, paging_token: &str) -> u32 {
+        if self.paging_token.as_deref() == Some(paging_token) {
+            self.count += 1;
+        } else {
+            self.paging_token = Some(paging_token.to_string());
+            self.count = 1;
+        }
+        self.count
+    }
+
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+// If `cursor` is still the literal 'now', replace it with the account's
+// current head via `resolve` and persist it via `persist`. Errors from
+// `resolve` propagate so the caller can back off and retry on the next
+// iteration with the cursor still 'now'. A persist failure is only logged:
+// the resolved cursor is already correct in memory, and poll_once persists
+// the cursor again on every matched payment anyway.
+async fn advance_now_cursor<R, RFut, P, PFut>(cursor: &mut String, resolve: R, persist: P) -> Result<()>
+where
+    R: FnOnce() -> RFut,
+    RFut: std::future::Future<Output = Result<String>>,
+    P: FnOnce(String) -> PFut,
+    PFut: std::future::Future<Output = Result<()>>,
+{
+    if cursor.as_str() != "now" {
+        return Ok(());
+    }
+    let resolved = resolve().await?;
+    tracing::info!(cursor = %resolved, "resolved 'now' cursor to current head");
+    *cursor = resolved.clone();
+    if let Err(err) = persist(resolved).await {
+        tracing::warn!(error = %err, "failed to persist initial cursor — will retry via next matched payment");
+    }
+    Ok(())
 }
 
 // One polling pass for one merchant: fetch whatever's new since `cursor`,
@@ -376,6 +478,11 @@ async fn watch_merchant_supervised(store: Store, merchant_id: Uuid, merchant_add
 // watch_merchant_supervised() (unbounded, one of many concurrent merchants)
 // share the exact same per-payment logic rather than maintaining two
 // copies of it.
+//
+// `in_flight` is set to the op being processed, so when a per-op failure
+// returns Err the caller knows which op to count it against. It is cleared
+// at the start of every poll, so a failure before any op (the page fetch)
+// leaves it None.
 async fn poll_once(
     horizon: &HorizonClient,
     store: &Store,
@@ -384,7 +491,9 @@ async fn poll_once(
     cursor: &mut String,
     cursor_key: &CursorKey,
     pending_checks: &mut Vec<tokio::task::JoinHandle<()>>,
+    in_flight: &mut Option<PaymentOp>,
 ) -> Result<bool> {
+    *in_flight = None;
     let ops = horizon.payments_since(merchant_address, cursor, 50).await?;
     let mut found_any = false;
 
@@ -396,6 +505,7 @@ async fn poll_once(
     let mut eurc_usdc_rate: Option<rust_decimal::Decimal> = None;
 
     for op in &ops {
+        *in_flight = Some(op.clone());
         if op.op_type != "payment" {
             *cursor = op.paging_token.clone();
             continue;
@@ -554,7 +664,7 @@ async fn poll_once(
             } else if fee_paging_token.is_some() {
                 ("collected", None, fee_usdc)
             } else {
-                let owed = money::owed_fee(raw_paid, expected_fee_bps, money::configured_floor());
+                let owed = money::owed_fee(raw_paid, expected_fee_bps, money::configured_floor()?);
                 let owed_usd = match applied_rate {
                     Some(rate) => owed * rate,
                     None => owed,
@@ -672,6 +782,7 @@ async fn poll_once(
         cursor_key.set(store, cursor).await?;
     }
 
+    *in_flight = None;
     Ok(found_any)
 }
 
@@ -687,6 +798,92 @@ async fn await_pending_checks(pending_checks: Vec<tokio::task::JoinHandle<()>>) 
         if let Err(err) = handle.await {
             tracing::warn!(error = %err, "a background compliance check task panicked");
         }
+    }
+}
+
+#[cfg(test)]
+mod op_failure_tests {
+    use super::{OpFailureTracker, MAX_CONSECUTIVE_OP_FAILURES};
+
+    #[test]
+    fn repeated_failures_on_one_op_count_up_to_the_threshold() {
+        let mut tracker = OpFailureTracker::default();
+        for expected in 1..=MAX_CONSECUTIVE_OP_FAILURES {
+            assert_eq!(tracker.record_failure("op-a"), expected);
+        }
+    }
+
+    #[test]
+    fn a_failure_on_a_different_op_does_not_share_the_counter() {
+        let mut tracker = OpFailureTracker::default();
+        tracker.record_failure("op-a");
+        tracker.record_failure("op-a");
+        assert_eq!(tracker.record_failure("op-b"), 1);
+        assert_eq!(tracker.record_failure("op-a"), 1);
+    }
+
+    #[test]
+    fn a_successful_poll_clears_the_count_so_transient_failures_skip_nothing() {
+        let mut tracker = OpFailureTracker::default();
+        for _ in 0..MAX_CONSECUTIVE_OP_FAILURES - 1 {
+            tracker.record_failure("op-a");
+        }
+        tracker.reset();
+        assert_eq!(tracker.record_failure("op-a"), 1);
+mod now_cursor_tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+
+    // Reproduces issue #518: Horizon fails once during the initial 'now'
+    // resolve. The cursor must not stay 'now' — the next attempt has to
+    // resolve it and persist the numeric head.
+    #[tokio::test]
+    async fn transient_resolve_failure_then_success_persists_a_numeric_cursor() {
+        let mut cursor = "now".to_string();
+        let attempts = Cell::new(0u32);
+        let persisted = RefCell::new(Vec::<String>::new());
+
+        let resolve = || async {
+            attempts.set(attempts.get() + 1);
+            if attempts.get() == 1 {
+                bail!("horizon unreachable");
+            }
+            Ok("123456".to_string())
+        };
+        let persist = |c: String| async {
+            persisted.borrow_mut().push(c);
+            Ok(())
+        };
+
+        // First loop iteration: resolve fails, caller backs off and retries.
+        assert!(advance_now_cursor(&mut cursor, resolve, persist).await.is_err());
+        assert_eq!(cursor, "now", "a failed resolve must leave the cursor as 'now' so it is retried");
+        assert!(persisted.borrow().is_empty());
+
+        // Next iteration: resolve succeeds.
+        let resolve = || async {
+            attempts.set(attempts.get() + 1);
+            Ok("123456".to_string())
+        };
+        let persist = |c: String| async {
+            persisted.borrow_mut().push(c);
+            Ok(())
+        };
+        advance_now_cursor(&mut cursor, resolve, persist).await.unwrap();
+
+        assert_eq!(cursor, "123456");
+        assert_eq!(*persisted.borrow(), vec!["123456".to_string()]);
+        assert_eq!(attempts.get(), 2);
+    }
+
+    // Once the cursor is numeric, resolve must never run again.
+    #[tokio::test]
+    async fn numeric_cursor_is_left_alone_without_resolving() {
+        let mut cursor = "42".to_string();
+        let resolve = || async { panic!("resolve must not be called for a numeric cursor") };
+        let persist = |_c: String| async { panic!("persist must not be called for a numeric cursor") };
+        advance_now_cursor(&mut cursor, resolve, persist).await.unwrap();
+        assert_eq!(cursor, "42");
     }
 }
 

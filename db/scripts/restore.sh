@@ -37,5 +37,20 @@ if [ "$TABLE_COUNT" -gt 0 ] && [ "${FORCE:-0}" != "1" ]; then
   exit 1
 fi
 
-pg_restore -d "$TARGET_DB" --clean --if-exists --no-owner "$DUMP_FILE"
+# --single-transaction: all-or-nothing. If any statement fails, the whole restore
+# rolls back, so a FORCE=1 restore can't leave the target half-dropped.
+# --exit-on-error: stop at the first failure instead of pressing on past it.
+pg_restore -d "$TARGET_DB" --single-transaction --exit-on-error --clean --if-exists --no-owner "$DUMP_FILE"
 echo "Restored $DUMP_FILE into '$TARGET_DB'."
+
+# Print row counts for key tables so verification is part of the run itself.
+# Tables missing from the dump are reported rather than failing the script.
+for TABLE in merchants payments schema_migrations; do
+  EXISTS=$(psql -tAc "SELECT to_regclass('public.$TABLE') IS NOT NULL" "$TARGET_DB")
+  if [ "$EXISTS" = "t" ]; then
+    COUNT=$(psql -tAc "SELECT count(*) FROM public.$TABLE" "$TARGET_DB")
+    echo "  $TABLE: $COUNT row(s)"
+  else
+    echo "  $TABLE: (table not present)"
+  fi
+done

@@ -19,7 +19,7 @@
     { "name": "fee one stroop below floor", "amount": "4.9999999", "bps": 100, "floor": "0.05", "fee": "0.0500000" },
     { "name": "fee one stroop above floor", "amount": "5.0001", "bps": 100, "floor": "0.05", "fee": "0.0500010" }
   ],
-  "_rejected_inputs_comment": "Amounts and floors are never negative. The backend's toStroops() throws on any of these rather than computing a fee (a signed decimal used to come out with the wrong magnitude, e.g. -5.5 as -4.5). No production path passes them; links.controller.ts and fees.controller.ts already reject them at the API boundary. The reconciler only reads the vectors array above.",
+  "_rejected_inputs_comment": "Amounts and floors are never negative. The backend's toStroops() throws on any of these rather than computing a fee (a signed decimal used to come out with the wrong magnitude, e.g. -5.5 as -4.5). No production path passes them; links.controller.ts and fees.controller.ts already reject them at the API boundary. The reconciler reads rejected_inputs too: its parser (reconciler/src/money.rs, rejected_inputs_are_rejected) must refuse every amount or floor listed here, and PLATFORM_FEE_FLOOR is validated at startup with the same rule.",
   "rejected_inputs": [
     { "name": "negative amount", "amount": "-5.5", "bps": 100, "floor": "0" },
     { "name": "negative whole amount", "amount": "-1", "bps": 100, "floor": "0" },

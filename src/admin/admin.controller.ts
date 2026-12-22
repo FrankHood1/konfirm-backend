@@ -34,6 +34,12 @@ const passwordResetSchema = z.object({
   reason: z.string().min(3).max(500),
 });
 
+export const removeTeamMemberSchema = z
+  .object({
+    reason: z.string().max(500).optional(),
+  })
+  .optional();
+
 const setMerchantStatusSchema = z.object({
   status: z.enum(['active', 'suspended']),
   reason: z.string().max(500).optional(),
@@ -320,10 +326,12 @@ export class AdminController {
     description:
       'Admin-level member removal — bypasses the owner-only and last-owner guards ' +
       'that the merchant-facing endpoint enforces. ' +
-      'Use this to revoke access to a compromised account. Logged to admin_actions.',
+      'Use this to revoke access to a compromised account. Logged to admin_actions ' +
+      "with the removed member's id, email and role; an optional reason is recorded too.",
   })
   @ApiParam({ name: 'id', description: 'Merchant UUID', type: 'string' })
   @ApiParam({ name: 'memberId', description: 'merchant_members UUID', type: 'string' })
+  @ApiBody(zodBody(removeTeamMemberSchema ?? z.object({}), 'Remove team member (optional reason)'))
   @ApiResponse({ status: 200, description: '{ ok: true }' })
   @ApiResponse({ status: 401, description: 'Not authenticated as admin.' })
   @ApiResponse({ status: 404, description: 'Merchant or member not found.' })
@@ -331,9 +339,15 @@ export class AdminController {
     @Param('id') merchantId: string,
     @Param('memberId') memberId: string,
     @Req() req: AuthedAdminRequest,
+    @Body(new ZodValidationPipe(removeTeamMemberSchema)) body: z.infer<typeof removeTeamMemberSchema> = {},
   ) {
-    await this.adminTeam.removeMember(merchantId, memberId);
-    await this.actions.log(req.admin.id, 'merchant.team.remove-member', 'merchant', merchantId, { memberId });
+    const removed = await this.adminTeam.removeMember(merchantId, memberId);
+    await this.actions.log(req.admin.id, 'merchant.team.remove-member', 'merchant', merchantId, {
+      memberId: removed.id,
+      email: removed.email,
+      role: removed.role,
+      ...(body?.reason !== undefined ? { reason: body.reason } : {}),
+    });
     return { ok: true };
   }
 
@@ -587,8 +601,12 @@ export class AdminController {
   })
   @ApiResponse({ status: 200, description: 'Per-token result with transaction hash or error reason.' })
   @ApiResponse({ status: 401, description: 'Not authenticated as admin.' })
-  allowlistChannelTokens() {
-    return this.blockchain.allowlistChannelTokens();
+  async allowlistChannelTokens(@Req() req: AuthedAdminRequest) {
+    const outcome = await this.blockchain.allowlistChannelTokens();
+    await this.actions.log(req.admin.id, 'channel.allowlist-tokens', 'contract', outcome.channelContractId, {
+      results: outcome.results,
+    });
+    return outcome;
   }
 
   // --- Notifications ---
@@ -674,11 +692,15 @@ export class AdminController {
   // --- Exchange rate ---
 
   @Get('exchange-rate/live')
-  @ApiOperation({ summary: 'Live exchange rates', description: 'Current XLM and EURC to USD rates used for fee math.' })
-  @ApiResponse({ status: 200, description: 'Live exchange rate object.' })
+  @ApiOperation({
+    summary: 'Live exchange rates',
+    description:
+      'Display-only live XLM/USDC and EURC/USDC mid rates from Horizon order books. Not used to convert payments.',
+  })
+  @ApiResponse({ status: 200, description: '{ xlm, eurc } live rate objects, each { rate, reachable }.' })
   @ApiResponse({ status: 401, description: 'Not authenticated as admin.' })
   getLiveExchangeRate() {
-    return this.exchangeRate.liveXlmUsdcRate();
+    return this.exchangeRate.liveRates();
   }
 
   @Get('exchange-rate/conversions')

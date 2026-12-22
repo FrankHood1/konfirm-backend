@@ -1,6 +1,12 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
 import { pool } from '../db/pool';
 
+export interface RemovedTeamMember {
+  id: string;
+  email: string;
+  role: string;
+}
+
 @Injectable()
 export class AdminTeamService {
   // Returns all team members for a given merchant, along with a count of
@@ -37,11 +43,14 @@ export class AdminTeamService {
   // an admin must be able to remove any member in a compromised account.
   // This is deliberately separate from the merchant-facing remove endpoint
   // (TeamService.removeMember) which enforces owner-only and last-owner guards.
-  async removeMember(merchantId: string, memberId: string): Promise<void> {
+  // Returns the removed member's id, email and role so the caller can keep
+  // them in the audit trail after the row is gone.
+  async removeMember(merchantId: string, memberId: string): Promise<RemovedTeamMember> {
     const { rows } = await pool.query(
-      'DELETE FROM merchant_members WHERE id = $1 AND merchant_id = $2 RETURNING id',
+      'DELETE FROM merchant_members WHERE id = $1 AND merchant_id = $2 RETURNING id, email, role',
       [memberId, merchantId],
     );
     if (rows.length === 0) throw new NotFoundException('member not found');
+    return rows[0] as RemovedTeamMember;
   }
 }

@@ -5,11 +5,11 @@
  * These tests use a real tmpdir with real .sql files and a fake Pool so they
  * exercise the actual file-system logic without touching a database.
  */
-import { mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdirSync, writeFileSync, rmSync, readdirSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { Pool } from 'pg';
-import { up, down } from './migrate';
+import { up, down, ensureTrackingTable, loadMigrationRenames, assertUniquePrefixes } from './migrate';
 
 // ── Minimal fake Pool ──────────────────────────────────────────────────────
 
@@ -21,12 +21,18 @@ function fakePool(applied: string[] = []): Pool {
 
   const query = jest.fn((sql: string, params?: unknown[]) => {
     if (sql.startsWith('CREATE TABLE')) return Promise.resolve({ rows: [] });
-    if (sql.startsWith('SELECT name FROM schema_migrations')) return Promise.resolve({ rows: [...rows].map((name) => ({ name })) });
+    if (sql.startsWith('ALTER TABLE')) return Promise.resolve({ rows: [] });
+    // Applied rows predate checksums here, so verifyAppliedChecksums backfills them.
+    if (sql.startsWith('SELECT name, checksum FROM schema_migrations')) {
+      return Promise.resolve({ rows: [...rows].map((name) => ({ name, checksum: null })) });
+    }
     if (sql.startsWith('SELECT name FROM schema_migrations ORDER BY')) {
+      // Most recently applied first, matching ORDER BY applied_at DESC, name DESC.
       const limit = Number((params as number[])[0]);
-      const toRevert = [...rows].slice(-limit);
+      const toRevert = [...rows].reverse().slice(0, limit);
       return Promise.resolve({ rows: toRevert.map((name) => ({ name })) });
     }
+    if (sql.startsWith('SELECT name FROM schema_migrations')) return Promise.resolve({ rows: [...rows].map((name) => ({ name })) });
     if (sql.startsWith('INSERT INTO schema_migrations')) {
       rows.add((params as string[])[0]);
       return Promise.resolve({ rows: [] });
@@ -39,8 +45,10 @@ function fakePool(applied: string[] = []): Pool {
     return Promise.resolve({ rows: [] });
   });
 
+  // The transactional path runs the migration and its tracking row on a pool
+  // client, so the client must answer the same queries as the pool.
   const client = {
-    query: jest.fn().mockResolvedValue({ rows: [] }),
+    query,
     release: jest.fn(),
   };
 
@@ -135,7 +143,8 @@ describe('down()', () => {
     writeUpOnly('001_no_down');
     const pool = fakePool(['001_no_down']);
 
-    await expect(down(1, pool, tmpDir)).rejects.toThrow('no down-migration found');
+    // down() checks every .up.sql for a pair before reverting anything.
+    await expect(down(1, pool, tmpDir)).rejects.toThrow('missing down-migration(s) for: 001_no_down');
   });
 
   it('does nothing when nothing has been applied', async () => {
@@ -146,5 +155,32 @@ describe('down()', () => {
       sql.startsWith('DELETE FROM schema_migrations'),
     );
     expect(deletes).toHaveLength(0);
+  });
+});
+
+describe('migration renames', () => {
+  it('re-keys tracking rows written under an old name', async () => {
+    const pool = fakePool([]);
+
+    await ensureTrackingTable(pool, { '034_old': '046_new' });
+
+    const updates = (pool.query as jest.Mock).mock.calls
+      .filter(([sql]: [string]) => sql.startsWith('UPDATE schema_migrations'))
+      .map(([, params]: [string, string[]]) => params);
+    expect(updates).toEqual([['034_old', '046_new']]);
+  });
+
+  it('every rename points at a migration file that exists under the new name', () => {
+    const migrationsDir = join(__dirname, 'migrations');
+    const renames = loadMigrationRenames();
+    for (const [oldName, newName] of Object.entries(renames)) {
+      expect(existsSync(join(migrationsDir, `${newName}.up.sql`))).toBe(true);
+      expect(existsSync(join(migrationsDir, `${oldName}.up.sql`))).toBe(false);
+    }
+  });
+
+  it('the real migrations directory has unique prefixes', () => {
+    const files = readdirSync(join(__dirname, 'migrations')).filter((f) => f.endsWith('.up.sql'));
+    expect(() => assertUniquePrefixes(files)).not.toThrow();
   });
 });
